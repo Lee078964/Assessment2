@@ -1,7 +1,7 @@
 import express from 'express';
-import { v4 as uuid } from 'uuid';
-import { requireAuth } from '../middleware/auth.js';
-import { cfg } from '../config.js';
+import { v4 as uuidv4 } from 'uuid';
+import { checkAuth } from '../middleware/auth.js';
+import { myConfig } from '../config.js';
 
 import { S3Client, DeleteObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
@@ -10,129 +10,125 @@ import { PutObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, PutCommand, QueryCommand, GetCommand, DeleteCommand } from '@aws-sdk/lib-dynamodb';
 
-const router = express.Router();
+const videoRouter = express.Router();
 
-const s3 = new S3Client({ region: cfg.region });
-const ddb = new DynamoDBClient({ region: cfg.region });
-const doc = DynamoDBDocumentClient.from(ddb);
+const s3Client = new S3Client({ region: myConfig.region });
+const ddbClient = new DynamoDBClient({ region: myConfig.region });
+const docClient = DynamoDBDocumentClient.from(ddbClient);
 
 // Helpers
-function ddbPk(email) { return email; } // required by CAB432: partition key named 'qut-username'
-function ddbSk(videoId) { return `video#${videoId}`; }
+function getPartitionKey(email) { return email; }
+function getSortKey(videoId) { return `video#${videoId}`; }
 
-/**
- * POST /videos
- * Body: { filename, contentType }
- * Returns: { videoId, putUrl, getUrl (hint) }
- */
-router.post('/', requireAuth, async (req, res, next) => {
+ // POST /videos
+ // Body: { filename, contentType }
+ // Returns: { videoId, putUrl, getUrl (hint) }
+ 
+videoRouter.post('/', checkAuth, async (req, res, next) => {
   try {
     const { filename, contentType } = req.body || {};
     if (!filename || !contentType) {
       return res.status(400).json({ error: 'filename and contentType required' });
     }
 
-    const videoId = uuid();
-    const key = `${req.user.username}/${videoId}/${filename}`;
+    const newVideoId = uuidv4();
+    const s3Key = `${req.userData.username}/${newVideoId}/${filename}`;
 
     // 1) Create metadata row in DynamoDB
-    await doc.send(new PutCommand({
-      TableName: cfg.ddbTable,
+    await docClient.send(new PutCommand({
+      TableName: myConfig.ddbTable,
       Item: {
-        'qut-username': ddbPk(req.user.email),
-        sortKey: ddbSk(videoId),
-        videoId,
-        key,
-        filename,
-        contentType,
+        'qut-username': getPartitionKey(req.userData.email),
+        sortKey: getSortKey(newVideoId),
+        videoId: newVideoId,
+        key: s3Key,
+        filename: filename,
+        contentType: contentType,
         createdAt: new Date().toISOString()
       }
     }));
 
     // 2) Pre-signed PUT for client upload
-    const putCmd = new PutObjectCommand({
-      Bucket: cfg.s3Bucket,
-      Key: key,
+    const putCommand = new PutObjectCommand({
+      Bucket: myConfig.s3Bucket,
+      Key: s3Key,
       ContentType: contentType
     });
-    const putUrl = await getSignedUrl(s3, putCmd, { expiresIn: 3600 });
+    const putSignedUrl = await getSignedUrl(s3Client, putCommand, { expiresIn: 3600 });
 
-    // Optional hint for fetching later
-    const getCmd = new GetObjectCommand({ Bucket: cfg.s3Bucket, Key: key });
-    const getUrl = await getSignedUrl(s3, getCmd, { expiresIn: 3600 });
+    // Hint for fetching later
+    const getCommand = new GetObjectCommand({ Bucket: myConfig.s3Bucket, Key: s3Key });
+    const getSignedUrlValue = await getSignedUrl(s3Client, getCommand, { expiresIn: 3600 });
 
-    res.json({ videoId, putUrl, getUrl });
-  } catch (err) {
-    next(err);
+    res.json({ videoId: newVideoId, putUrl: putSignedUrl, getUrl: getSignedUrlValue });
+  } catch (error) {
+    next(error);
   }
 });
 
-/**
- * GET /videos
- * Lists current user's videos
- */
-router.get('/', requireAuth, async (req, res, next) => {
+ // GET /videos
+ // Lists current user's videos
+ 
+videoRouter.get('/', checkAuth, async (req, res, next) => {
   try {
-    const out = await doc.send(new QueryCommand({
-      TableName: cfg.ddbTable,
-      KeyConditionExpression: '#pk = :v',
+    const queryResult = await docClient.send(new QueryCommand({
+      TableName: myConfig.ddbTable,
+      KeyConditionExpression: '#pk = :val',
       ExpressionAttributeNames: { '#pk': 'qut-username' },
-      ExpressionAttributeValues: { ':v': ddbPk(req.user.email) }
+      ExpressionAttributeValues: { ':val': getPartitionKey(req.userData.email) }
     }));
 
-    res.json({ items: out.Items ?? [] });
-  } catch (err) {
-    next(err);
+    res.json({ items: queryResult.Items ?? [] });
+  } catch (error) {
+    next(error);
   }
 });
 
-/**
- * GET /videos/:id/url
- * Returns pre-signed GET URL for a video
- */
-router.get('/:id/url', requireAuth, async (req, res, next) => {
+ // GET /videos/:id/url
+ // Returns pre-signed GET URL for a video
+ 
+videoRouter.get('/:id/url', checkAuth, async (req, res, next) => {
   try {
-    const id = req.params.id;
-    const itemRes = await doc.send(new GetCommand({
-      TableName: cfg.ddbTable,
-      Key: { 'qut-username': ddbPk(req.user.email), sortKey: ddbSk(id) }
+    const videoId = req.params.id;
+    const itemResponse = await docClient.send(new GetCommand({
+      TableName: myConfig.ddbTable,
+      Key: { 'qut-username': getPartitionKey(req.userData.email), sortKey: getSortKey(videoId) }
     }));
-    const item = itemRes.Item;
-    if (!item) return res.status(404).json({ error: 'Not found' });
+    const videoItem = itemResponse.Item;
+    if (!videoItem) return res.status(404).json({ error: 'Video not found' });
 
-    const getCmd = new GetObjectCommand({ Bucket: cfg.s3Bucket, Key: item.key });
-    const url = await getSignedUrl(s3, getCmd, { expiresIn: 3600 });
-    res.json({ url });
-  } catch (err) {
-    next(err);
+    const getCmd = new GetObjectCommand({ Bucket: myConfig.s3Bucket, Key: videoItem.key });
+    const signedUrl = await getSignedUrl(s3Client, getCmd, { expiresIn: 3600 });
+    res.json({ url: signedUrl });
+  } catch (error) {
+    next(error);
   }
 });
 
-/**
- * DELETE /videos/:id
- * Deletes both metadata and S3 object
- */
-router.delete('/:id', requireAuth, async (req, res, next) => {
+ // DELETE /videos/:id
+ // Deletes both metadata and S3 object
+ 
+videoRouter.delete('/:id', checkAuth, async (req, res, next) => {
   try {
-    const id = req.params.id;
+    const videoId = req.params.id;
 
-    const itemRes = await doc.send(new GetCommand({
-      TableName: cfg.ddbTable,
-      Key: { 'qut-username': ddbPk(req.user.email), sortKey: ddbSk(id) }
+    const itemResponse = await docClient.send(new GetCommand({
+      TableName: myConfig.ddbTable,
+      Key: { 'qut-username': getPartitionKey(req.userData.email), sortKey: getSortKey(videoId) }
     }));
-    const item = itemRes.Item;
-    if (!item) return res.status(404).json({ error: 'Not found' });
+    const videoItem = itemResponse.Item;
+    if (!videoItem) return res.status(404).json({ error: 'Video not found' });
 
-    await doc.send(new DeleteCommand({
-      TableName: cfg.ddbTable,
-      Key: { 'qut-username': ddbPk(req.user.email), sortKey: ddbSk(id) }
+    await docClient.send(new DeleteCommand({
+      TableName: myConfig.ddbTable,
+      Key: { 'qut-username': getPartitionKey(req.userData.email), sortKey: getSortKey(videoId) }
     }));
 
-    await s3.send(new DeleteObjectCommand({ Bucket: cfg.s3Bucket, Key: item.key }));
-    res.json({ ok: true });
-  } catch (err) {
-    next(err);
+    await s3Client.send(new DeleteObjectCommand({ Bucket: myConfig.s3Bucket, Key: videoItem.key }));
+    res.json({ success: true });
+  } catch (error) {
+    next(error);
   }
 });
 
-export default router;
+export default videoRouter;

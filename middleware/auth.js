@@ -1,28 +1,27 @@
 import { CognitoJwtVerifier } from 'aws-jwt-verify';
-import { cfg } from '../config.js';
+import { myConfig } from '../config.js';
 
-const verifier = CognitoJwtVerifier.create({
-  userPoolId: cfg.userPoolId,
-  tokenUse: 'id',              // verify the IdToken
-  clientId: cfg.clientId
+const jwtVerifier = CognitoJwtVerifier.create({
+  userPoolId: myConfig.userPoolId,
+  tokenUse: 'id',
+  clientId: myConfig.clientId
 });
 
-export async function requireAuth(req, res, next) {
+export async function checkAuth(req, res, next) {
   try {
-    const auth = req.headers.authorization || '';
-    const token = auth.startsWith('Bearer ') ? auth.slice(7) : null;
-    if (!token) return res.status(401).json({ error: 'Missing Bearer token' });
+    const authHeader = req.headers.authorization || '';
+    const tokenValue = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
+    if (!tokenValue) return res.status(401).json({ error: 'Missing Bearer token' });
 
-    const payload = await verifier.verify(token);
-    // Attach selected claims for later use
-    req.user = {
-      sub: payload.sub,
-      email: payload.email || payload['cognito:username'],
-      username: payload['cognito:username'] || payload.email
+    const tokenPayload = await jwtVerifier.verify(tokenValue);
+    req.userData = {
+      sub: tokenPayload.sub,
+      email: tokenPayload.email || tokenPayload['cognito:username'],
+      username: tokenPayload['cognito:username'] || tokenPayload.email
     };
     next();
-  } catch (err) {
-    console.error('JWT verify failed:', err);
+  } catch (error) {
+    console.error('JWT verification failed:', error);
     res.status(401).json({ error: 'Invalid or expired token' });
   }
 }

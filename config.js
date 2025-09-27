@@ -1,6 +1,6 @@
 import 'dotenv/config';
 
-export const cfg = {
+export const myConfig = {
   region: process.env.AWS_REGION || 'ap-southeast-2',
   userPoolId: process.env.COGNITO_USER_POOL_ID,
   clientId: process.env.COGNITO_CLIENT_ID,
@@ -10,6 +10,6 @@ export const cfg = {
   appBaseUrl: process.env.APP_BASE_URL || 'http://localhost:3000'
 };
 
-for (const [k, v] of Object.entries(cfg)) {
-  if (!v) console.warn(`[warn] Missing env: ${k}`);
+for (const [key, value] of Object.entries(myConfig)) {
+  if (!value) console.warn(`[warning] Missing environment variable: ${key}`);
 }
